@@ -31,10 +31,10 @@ codec = { workspace = true, optional = true }
 # caching_sha2_password: the estate's SHA-256 for the scramble
 # (codec::digest), and RSA-OAEP for the password sent to a server's public
 # key outside TLS. MySQL pads with OAEP over SHA-1, so sha1 is here as the
-# digest type rsa's OAEP takes, of the digest generation rsa 0.9 is built
-# on; it hashes nothing else.
-rsa = { version = "0.9", optional = true }
-sha1 = { version = "0.10", optional = true }
+# digest type rsa's OAEP takes, of the digest generation rsa is built on;
+# it hashes nothing else.
+rsa = { version = "0.10", optional = true }
+sha1 = { version = "0.11", optional = true }
 # What a login checks the server by under TLS (`tls::ClientSettings`), and
 # the trust store the guarded login's test checks a certificate in.
 tls = { workspace = true, optional = true }

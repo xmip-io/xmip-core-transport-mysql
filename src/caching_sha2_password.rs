@@ -29,7 +29,7 @@ use codec::digest::{Sha256, sha256};
 use mariadb::{Authentication, Conversation, Result, Step, Verification, protocol_error};
 use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::pkcs8::{DecodePublicKey, EncodePublicKey, LineEnding};
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+use rsa::{Oaep, PrivateKey, PublicKey};
 
 /// The plugin's name on the wire.
 pub const CACHING_SHA2_PASSWORD: &str = "caching_sha2_password";
@@ -92,11 +92,11 @@ pub fn encrypt(pem: &[u8], password: &str, nonce: &[u8]) -> Result<Vec<u8>> {
     let text = std::str::from_utf8(pem)
         .map_err(|_| protocol_error("the server's public key is not text"))?
         .trim_end_matches('\0');
-    let key = RsaPublicKey::from_public_key_pem(text)
-        .or_else(|_| RsaPublicKey::from_pkcs1_pem(text))
+    let key = PublicKey::from_public_key_pem(text)
+        .or_else(|_| PublicKey::from_pkcs1_pem(text))
         .map_err(|e| protocol_error(format!("the server's public key: {e}")))?;
     let clear = masked(&ended(password), nonce);
-    key.encrypt(&mut Random, Oaep::new::<sha1::Sha1>(), &clear)
+    key.encrypt(&mut Random, Oaep::<sha1::Sha1>::new(), &clear)
         .map_err(|e| protocol_error(format!("encrypting the password: {e}")))
 }
 
@@ -145,10 +145,10 @@ impl CachingSha2Cache {
 
     /// The key this process's far ends hold, made once, by [`Self::ready`]
     /// or the first time a client in the clear asks for it.
-    fn key() -> &'static (RsaPrivateKey, String) {
-        static KEY: LazyLock<(RsaPrivateKey, String)> = LazyLock::new(|| {
-            let private = RsaPrivateKey::new(&mut Random, KEY_BITS).expect("an RSA key");
-            let public = RsaPublicKey::from(&private)
+    fn key() -> &'static (PrivateKey, String) {
+        static KEY: LazyLock<(PrivateKey, String)> = LazyLock::new(|| {
+            let private = PrivateKey::new(&mut Random, KEY_BITS).expect("an RSA key");
+            let public = PublicKey::from(&private)
                 .to_public_key_pem(LineEnding::LF)
                 .expect("a public key in PEM");
             (private, public)
@@ -175,7 +175,8 @@ impl CachingSha2Cache {
         let (private, public) = Self::key();
         conversation.more(public.as_bytes())?;
         let sealed = conversation.read()?;
-        let Ok(opened) = private.decrypt(Oaep::new::<sha1::Sha1>(), &sealed) else {
+        let Ok(opened) = private.decrypt_blinded(&mut Random, Oaep::<sha1::Sha1>::new(), &sealed)
+        else {
             return Ok(None);
         };
         Ok(Some(masked(&opened, nonce)))
@@ -213,32 +214,29 @@ impl Verification for CachingSha2Cache {
     }
 }
 
-/// The operating system's random source, as RSA draws from it.
+/// The operating system's random source, as RSA draws from it: a source
+/// that never fails (`rand_core` 0.10's `TryRng` with an `Infallible`
+/// error, which makes it a `CryptoRng` as well).
 struct Random;
 
-impl rsa::rand_core::RngCore for Random {
-    fn next_u32(&mut self) -> u32 {
-        u32::from_le_bytes(codec::random::array())
+impl rsa::rand_core::TryRng for Random {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> core::result::Result<u32, Self::Error> {
+        Ok(u32::from_le_bytes(codec::random::array()))
     }
 
-    fn next_u64(&mut self) -> u64 {
-        u64::from_le_bytes(codec::random::array())
+    fn try_next_u64(&mut self) -> core::result::Result<u64, Self::Error> {
+        Ok(u64::from_le_bytes(codec::random::array()))
     }
 
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        codec::random::fill(dest);
-    }
-
-    fn try_fill_bytes(
-        &mut self,
-        dest: &mut [u8],
-    ) -> core::result::Result<(), rsa::rand_core::Error> {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> core::result::Result<(), Self::Error> {
         codec::random::fill(dest);
         Ok(())
     }
 }
 
-impl rsa::rand_core::CryptoRng for Random {}
+impl rsa::rand_core::TryCryptoRng for Random {}
 
 #[cfg(test)]
 mod tests {
@@ -266,7 +264,7 @@ mod tests {
         let sealed = encrypt(public.as_bytes(), "a password longer than its nonce", nonce)
             .expect("encrypted");
         let opened = private
-            .decrypt(Oaep::new::<sha1::Sha1>(), &sealed)
+            .decrypt_blinded(&mut Random, Oaep::<sha1::Sha1>::new(), &sealed)
             .expect("decrypted");
         assert_eq!(
             masked(&opened, nonce),
