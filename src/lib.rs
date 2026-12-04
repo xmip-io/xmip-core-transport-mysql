@@ -7,16 +7,17 @@
 //!
 //! MySQL and `MariaDB` speak one protocol, and it is
 //! `xmip-core-library-mariadb`'s: the packets, the greeting, the result set,
-//! the client and the far end. What is MySQL's own is this crate's, so that
-//! whatever Oracle changes in MySQL lands here and nowhere else (the owner,
-//! 2026-10-14: *One never knows what Oracle does or do not*): the login.
-//! MySQL logs in with `caching_sha2_password` (`caching_sha2_password.rs`),
-//! its default since 8.0 and its only password plugin since 9.0; a server
-//! that still switches an account to `mysql_native_password` (8.0, or 8.4
-//! started with it) is answered in that, the library's. The full
-//! authentication — the password itself, which a server whose cache does
-//! not hold the account asks for — goes over the estate's TLS where
-//! `tls = true`, and encrypted to the server's RSA key otherwise.
+//! the client and the far end. What is MySQL's own lands here and in its
+//! logins' modules, so that whatever Oracle changes in MySQL lands nowhere
+//! else (the owner, 2026-10-14: *One never knows what Oracle does or do
+//! not*). A login is a plugin's, and each plugin a mechanism in its own
+//! module (ADR-0068, amendment 2026-12-04): `caching_sha2_password`, MySQL's
+//! default since 8.0 and its only password plugin since 9.0, and
+//! `mysql_native_password`, which a server may still switch an account to
+//! (8.0, or 8.4 started with it). This crate logs in by the plugin the
+//! server names among those the Location's identity is presented in
+//! (`transport::sql::plugins`), MySQL's own first, and its far end checks a
+//! login by what it is handed ([`MySql::admitting`]); it computes none.
 //!
 //! **The transport is every SQL technology's**, `transport::sql`'s
 //! `SqlTransport` over this crate's [`MySql`] wire (2026-11-13): a Receive
@@ -36,9 +37,6 @@
 //! **Built with its `declaration` feature alone** the crate is
 //! [`declaration`].
 
-#[cfg(feature = "default")]
-pub mod caching_sha2_password;
-
 #[cfg(feature = "declaration")]
 pub mod declaration;
 
@@ -50,54 +48,71 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "default")]
-use mariadb::{Authentication, Client, Expecting, Insert, Logon, NativePassword, Session};
+use mariadb::{Client, Expecting, Insert, Session};
 #[cfg(feature = "default")]
 use sql::Dialect;
 #[cfg(feature = "default")]
 use tls::ClientSettings;
 #[cfg(feature = "default")]
+use transport::admit::Admit;
+#[cfg(feature = "default")]
 use transport::error::{Result, protocol_error};
+#[cfg(feature = "default")]
+use transport::sql::plugins::{self, CACHING_SHA2_PASSWORD, NATIVE_PASSWORD};
 #[cfg(feature = "default")]
 use transport::sql::{Probe, Rows, SqlTransport, Wire};
 #[cfg(feature = "default")]
-use transport::{Login, Taken, pool::alive, socket};
+use transport::{Login, Presenting, Taken, pool::alive, socket};
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
-
-#[cfg(feature = "default")]
-pub use caching_sha2_password::{CachingSha2Cache, CachingSha2Password};
-
-/// The plugins this crate logs in with: MySQL's own first, and the native
-/// password a server may still switch an account to.
-#[cfg(feature = "default")]
-const PLUGINS: &[&dyn Authentication] = &[&CachingSha2Password, &NativePassword];
 
 /// A Location over a MySQL server.
 #[cfg(feature = "default")]
 pub type MySqlTransport = SqlTransport<MySql>;
 
-/// MySQL's wire: `xmip-core-library-mariadb`'s client with MySQL's
-/// logins, TLS before the login where asked for, and the far end's memory
-/// of a full login.
+/// MySQL's wire: `xmip-core-library-mariadb`'s client, logging in by the
+/// plugins its identity is presented in, TLS before the login where asked
+/// for; and what its far end checks a login by, handed in.
 #[cfg(feature = "default")]
 #[derive(Clone, Default)]
 pub struct MySql {
     /// TLS before the login, where asked for.
     guard: Option<ClientSettings>,
-    /// What this technology's far end remembers of a full login. Cloned,
-    /// the same memory.
-    cache: Arc<CachingSha2Cache>,
+    /// What its far end checks a login by; every login refused where
+    /// nothing is handed in.
+    admit: Option<Arc<dyn Admit>>,
+}
+
+#[cfg(feature = "default")]
+impl std::fmt::Debug for MySql {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MySql")
+            .field("guard", &self.guard)
+            .field(
+                "admit",
+                &self.admit.as_ref().map(|admit| admit.mechanisms()),
+            )
+            .finish()
+    }
 }
 
 #[cfg(feature = "default")]
 impl MySql {
     /// Logging in under TLS, as `guard` says.
     #[must_use]
-    pub fn guarded(guard: ClientSettings) -> Self {
+    pub const fn guarded(guard: ClientSettings) -> Self {
         Self {
             guard: Some(guard),
-            cache: Arc::default(),
+            admit: None,
         }
+    }
+
+    /// Its far end checking a login by `admit`: the mechanisms' inward
+    /// sides, handed in where they are linked.
+    #[must_use]
+    pub fn admitting(mut self, admit: Arc<dyn Admit>) -> Self {
+        self.admit = Some(admit);
+        self
     }
 
     /// The TLS a login is guarded by, where one is.
@@ -106,10 +121,10 @@ impl MySql {
         self.guard.as_ref()
     }
 
-    /// What the far end remembers of a full login.
+    /// What its far end checks a login by, where something is handed in.
     #[must_use]
-    pub fn cache(&self) -> &CachingSha2Cache {
-        &self.cache
+    pub const fn admit(&self) -> Option<&Arc<dyn Admit>> {
+        self.admit.as_ref()
     }
 }
 
@@ -120,13 +135,21 @@ impl Wire for MySql {
     const NAME: &'static str = "mysql";
     const SCHEMES: &'static [&'static str] = declaration::SCHEMES;
     const SETTINGS: &'static Settings = declaration::SETTINGS;
-    /// A login with a password, so `caching_sha2_password` is spoken whole.
+    /// A user with no password, which the far end demands and the near end
+    /// gives: a login with a secret is its plugin's module's to test.
     const PROBE: Probe = Probe {
         database: "probe",
         user: "xmip",
-        password: "xmip",
+        password: "",
         target: "probe/payload",
     };
+    /// A password, in the login plugin the server names, and a client
+    /// certificate, presented in the TLS a login is guarded by where
+    /// `tls = true` and the server asks for one ([`Wire::presenting`]).
+    const FRAMES: &'static [transport::Frame] =
+        &[transport::Frame::Plugin, transport::Frame::Certificate];
+    /// The Location's own secret in either plugin, MySQL's own first.
+    const OWN: &'static [transport::Form] = &[CACHING_SHA2_PASSWORD, NATIVE_PASSWORD];
 
     fn dialect() -> &'static Dialect {
         &sql::MARIADB
@@ -145,21 +168,43 @@ impl Wire for MySql {
         })
     }
 
+    /// Its TLS presenting the certificate `certificate_pem` holds; in the
+    /// clear, itself.
+    fn presenting(&self, certificate_pem: &[u8]) -> Result<Self> {
+        let guard = self.guard.as_ref();
+        Ok(Self {
+            guard: guard
+                .map(|guard| guard.presenting(certificate_pem))
+                .transpose()?,
+            admit: self.admit.clone(),
+        })
+    }
+
+    /// Protected where `tls = true`, clear otherwise.
+    fn channel(&self) -> transport::Channel {
+        transport::Channel::protected_if(self.guard.is_some())
+    }
+
+    /// Logged in by the plugin the server names among those its identity
+    /// is presented in (`transport::sql::plugins`).
     fn connect(
         &self,
         server: &str,
         database: &str,
-        presented: &Login,
+        login: &Login,
+        presenting: Option<&Presenting>,
         timeout: Option<Duration>,
     ) -> Result<Client> {
-        let logon = Logon {
-            user: &presented.user,
-            password: &presented.password,
+        let guard = self.guard.as_ref();
+        plugins::connect(
+            server,
             database,
-            plugins: PLUGINS,
-            guard: self.guard.as_ref(),
-        };
-        Ok(Client::connect(server, &logon, timeout)?)
+            login,
+            presenting,
+            guard,
+            timeout,
+            Self::NAME,
+        )
     }
 
     /// While the server has not closed the connection — its `wait_timeout`
@@ -178,12 +223,6 @@ impl Wire for MySql {
         Ok(())
     }
 
-    /// The key a login in the clear is answered with, made before the far
-    /// end is bound.
-    fn ready_far_end(&self) {
-        CachingSha2Cache::ready();
-    }
-
     /// The client keeps its connection for the next insert.
     fn take_one(transport: &MySqlTransport, listener: &TcpListener) -> Result<Taken> {
         let mut session = accept_one(transport, listener)?;
@@ -194,24 +233,17 @@ impl Wire for MySql {
     }
 }
 
-/// The login `transport`'s far end admits: its user and password, checked
-/// by `caching_sha2_password` against its cache.
-#[cfg(feature = "default")]
-#[must_use]
-pub fn expecting(transport: &MySqlTransport) -> Expecting<'_> {
-    let login = transport.login();
-    Expecting::new(&login.user, &login.password, transport.wire().cache())
-}
-
-/// Accept one client on a listener `transport` bound, demanding its user
-/// and password.
+/// Accept one client on a listener `transport` bound, its login checked by
+/// what its wire's far end is handed ([`MySql::admitting`]).
 ///
 /// # Errors
-/// Where the connection could not be accepted or the login failed.
+/// Where nothing is handed in to check a login by, the connection could
+/// not be accepted or the login failed.
 #[cfg(feature = "default")]
 pub fn accept_one(transport: &MySqlTransport, listener: &TcpListener) -> Result<Session> {
+    let verification = plugins::admitted(transport.wire().admit())?;
     let (stream, _) = socket::accept_tcp(listener, transport.timeout())?;
-    Ok(Session::accept(stream, &expecting(transport))?)
+    Ok(Session::accept(stream, &Expecting::new(&verification))?)
 }
 
 /// The Stream `insert` carries, as `transport`'s column holds it, its
@@ -233,12 +265,41 @@ mod tests {
     use super::*;
     use transport::error::TransportError;
     use transport::payload::edge_payloads;
+    use transport::secured::Kept;
     use transport::sql::DEFAULT_QUERY;
-    use transport::{Configured, Loopback, Transport};
+    use transport::sql::plugins::StandInAdmit;
+    use transport::{Configured, Frame, Loopback, Transport};
+    use xcore::SecretKind;
     use xcore::settings::Applies;
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
+    }
+
+    /// A far end on a fresh port admitting `xmip` by `secret`, empty for
+    /// an account without one, through the stand-in far end.
+    fn far(secret: &str) -> MySqlTransport {
+        MySqlTransport::new("127.0.0.1:0", "orders", "xmip")
+            .with_wire(MySql::default().admitting(StandInAdmit::of("xmip", secret)))
+            .timing_out_after(secs(5))
+    }
+
+    /// A near end on `address` logging in as `xmip` by `secret`, its own
+    /// secret presented by the stand-in's plugin.
+    fn near(address: &str, secret: &str) -> MySqlTransport {
+        let kept = Arc::new(Kept::default());
+        kept.set("own.mysql", SecretKind::Password, secret);
+        MySqlTransport::new(address, "orders", "xmip")
+            .timing_out_after(secs(5))
+            .presenting(kept.presenting_in("own.mysql", Frame::Plugin))
+            .expect("presented")
+    }
+
+    /// The loopback pair, its far end admitting the probe's user, who has
+    /// no password.
+    fn loopback() -> MySqlTransport {
+        let admit = StandInAdmit::of(MySql::PROBE.user, MySql::PROBE.password);
+        MySqlTransport::loopback().with_wire(MySql::default().admitting(admit))
     }
 
     #[test]
@@ -259,50 +320,30 @@ mod tests {
             "the host's name"
         );
         assert_eq!(built.name(), "mysql");
+        assert_eq!(
+            MySqlTransport::OWN,
+            [CACHING_SHA2_PASSWORD, NATIVE_PASSWORD],
+            "MySQL's own plugin first"
+        );
     }
 
     #[test]
-    fn the_first_login_is_full_over_the_servers_key_and_the_next_is_fast() {
-        let far_end = MySqlTransport::new("127.0.0.1:0", "orders", "xmip")
-            .with_password("secret")
-            .timing_out_after(secs(5));
+    fn a_login_is_its_plugins_and_a_wrong_secret_is_refused_on_both_ends() {
+        let far_end = far("secret");
         let (listener, address) = far_end.bind().expect("binding");
-        let near = MySqlTransport::new(address, "orders", "xmip")
-            .with_password("secret")
-            .timing_out_after(secs(5));
-        let sending = near.clone();
         let sender = std::thread::spawn(move || {
-            sending.send("inbox/payload", b"first")?;
-            sending.connect()?.close()?;
-            Ok::<_, TransportError>(())
+            near(&address, "secret").send("inbox/payload", b"first")?;
+            Ok::<_, TransportError>(near(&address, "wrong").send("inbox/payload", b"x"))
         });
-        assert!(
-            !far_end.wire().cache().holds(),
-            "a server just started holds no account"
-        );
-        let mut session = accept_one(&far_end, &listener).expect("full");
-        assert!(far_end.wire().cache().holds(), "a full login is remembered");
+        let mut session = accept_one(&far_end, &listener).expect("admitted");
+        assert_eq!(session.user(), "xmip");
         let insert = session.next_insert().expect("insert").expect("one");
         assert_eq!(taken(&far_end, &session, insert).bytes, b"first");
-        accept_one(&far_end, &listener).expect("fast");
-        sender.join().expect("thread").expect("sending");
-    }
-
-    #[test]
-    fn a_wrong_password_is_refused_after_the_full_authentication() {
-        let far_end = MySqlTransport::new("127.0.0.1:0", "orders", "xmip")
-            .with_password("secret")
-            .timing_out_after(secs(5));
-        let (listener, address) = far_end.bind().expect("binding");
-        let sender = std::thread::spawn(move || {
-            MySqlTransport::new(address, "orders", "xmip")
-                .with_password("wrong")
-                .timing_out_after(secs(5))
-                .send("inbox/payload", b"x")
-        });
         let error = accept_one(&far_end, &listener).err().expect("refused");
         assert!(error.message.contains("Access denied for user 'xmip'"));
-        let refused = sender.join().expect("thread").expect_err("refused");
+        assert!(error.message.contains("the stand-in refuses"), "{error}");
+        let refused = sender.join().expect("thread").expect("sending");
+        let refused = refused.expect_err("refused");
         assert!(!refused.retryable);
         assert!(
             refused.message.contains("1045 (28000)"),
@@ -311,69 +352,31 @@ mod tests {
         );
     }
 
+    /// A password is said by its plugin's presenter alone: one given with
+    /// none to say it is refused before anything is sent, and a far end
+    /// handed nothing to check a login by refuses every login.
     #[test]
-    fn a_full_login_under_tls_sends_the_password_inside_it() {
-        let signed = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
-            .expect("a certificate");
-        let served = tls::server_config(
-            signed.cert.pem().as_bytes(),
-            signed.signing_key.serialize_pem().as_bytes(),
-        )
-        .expect("server config");
-        let trust = tls::trusting(signed.cert.pem().as_bytes()).expect("trust");
-        let far_end = MySqlTransport::new("127.0.0.1:0", "orders", "xmip")
+    fn a_password_no_plugin_says_and_a_far_end_checking_nothing_are_refused() {
+        let unsaid = MySqlTransport::new("127.0.0.1:9", "orders", "xmip")
             .with_password("secret")
-            .timing_out_after(secs(5));
-        let (listener, address) = far_end.bind().expect("binding");
-        let near = MySqlTransport::new(address, "orders", "xmip")
-            .with_password("secret")
-            .timing_out_after(secs(5))
-            .with_wire(MySql::guarded(
-                ClientSettings::trusting(Arc::new(trust)).named("localhost"),
-            ));
-        let sender = std::thread::spawn(move || near.send("inbox/payload", b"guarded"));
-        let (stream, _) = socket::accept_tcp(&listener, Some(secs(5))).expect("accepted");
-        let expecting = expecting(&far_end).guarded(Arc::new(served));
-        let mut session = Session::accept(stream, &expecting).expect("logged in");
-        assert!(session.guarded());
-        assert!(
-            far_end.wire().cache().holds(),
-            "the password came whole, under TLS"
-        );
-        let insert = session.next_insert().expect("insert").expect("one");
-        assert_eq!(taken(&far_end, &session, insert).bytes, b"guarded");
-        sender.join().expect("thread").expect("sending");
-    }
-
-    #[test]
-    fn a_server_switching_an_account_to_the_native_password_is_answered_in_it() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address").to_string();
-        let far = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept");
-            stream.set_read_timeout(Some(secs(5))).expect("timeout");
-            let expecting = Expecting::new("xmip", "secret", &NativePassword)
-                .greeting_in(caching_sha2_password::CACHING_SHA2_PASSWORD);
-            Session::accept(stream, &expecting).map(Session::serve)
-        });
-        let near = MySqlTransport::new(address, "orders", "xmip")
-            .with_password("secret")
-            .timing_out_after(secs(5));
-        near.connect().expect("switched").close().expect("quit");
-        far.join().expect("thread").expect("login").expect("served");
+            .connect()
+            .err()
+            .expect("refused");
+        assert!(!unsaid.retryable);
+        assert!(unsaid.message.contains("presented in none"), "{unsaid}");
+        assert!(!unsaid.message.contains("secret"), "{unsaid}");
+        let unchecking = MySqlTransport::new("127.0.0.1:0", "orders", "xmip");
+        let (listener, _) = unchecking.bind().expect("binding");
+        let refused = accept_one(&unchecking, &listener).err().expect("refused");
+        assert!(refused.message.contains("handed nothing"), "{refused}");
     }
 
     #[test]
     fn a_receive_runs_the_query_and_accept_consumes_the_accepted_row() {
-        let far_end = MySqlTransport::new("127.0.0.1:0", "orders", "xmip")
-            .with_password("secret")
-            .timing_out_after(secs(5));
+        let far_end = far("secret");
         let (listener, address) = far_end.bind().expect("binding");
         let receiver = std::thread::spawn(move || {
-            let near = MySqlTransport::new(address, "orders", "xmip")
-                .with_password("secret")
-                .with_accept("DELETE FROM inbox WHERE id = ?")
-                .timing_out_after(secs(5));
+            let near = near(&address, "secret").with_accept("DELETE FROM inbox WHERE id = ?");
             let mut arrived = near.receive()?;
             assert_eq!(arrived.len(), 2);
             assert!(arrived[0].origin_uri.starts_with("mysql://"));
@@ -398,7 +401,7 @@ mod tests {
 
     #[test]
     fn the_loopback_returns_the_edge_payloads_whole() {
-        let pair = MySqlTransport::loopback();
+        let pair = loopback();
         for (name, payload) in edge_payloads() {
             assert!(pair.refuses(&payload).is_none(), "{name}");
             let arrived = pair.round(&payload).expect(name);
@@ -409,11 +412,11 @@ mod tests {
 
     /// The System Tests run one pair's rounds from their workers at once: each
     /// round its own far end, every near end the pair's pool and the far
-    /// ends its one cache, the first logins full while it holds nothing.
+    /// ends the one check handed in.
     #[test]
     fn rounds_of_one_pair_at_once_each_return_their_payload() {
         const ROUNDS: usize = 16;
-        let pair = MySqlTransport::loopback();
+        let pair = loopback();
         std::thread::scope(|scope| {
             let rounds: Vec<_> = (0..ROUNDS)
                 .map(|n| {
@@ -426,5 +429,28 @@ mod tests {
                 assert_eq!(arrived.bytes, format!("round {n}").as_bytes());
             }
         });
+    }
+
+    /// A client certificate is presented in the TLS a login is guarded by,
+    /// read as each login starts, and a secret holding none is refused
+    /// without its value said; in the clear there is no handshake to
+    /// present it in (ADR-0019, clause 3, amendment 2026-12-03).
+    #[test]
+    fn a_certificate_rides_the_tls_alone_and_one_that_reads_not_is_never_said() {
+        assert!(MySqlTransport::FRAMES.contains(&transport::Frame::Certificate));
+        assert!(
+            MySql::guarded(ClientSettings::native())
+                .channel()
+                .is_protected()
+        );
+        assert!(!MySql::default().channel().is_protected());
+        let drawn = transport::secured::Kept::drawn();
+        let clear = MySql::default().presenting(drawn.as_bytes());
+        assert!(clear.expect("nothing to present it in").guard().is_none());
+        let guarded = MySql::guarded(ClientSettings::native());
+        let refused = guarded
+            .presenting(drawn.as_bytes())
+            .expect_err("no certificate");
+        assert!(!refused.message.contains(&drawn), "{refused}");
     }
 }

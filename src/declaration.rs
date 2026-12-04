@@ -4,8 +4,9 @@
 //! declares stays `transport::sql`'s. Its login's TLS, declared here, is read
 //! by `transport::sql::client_tls`.
 
+use transport::TLS_NAME;
 use transport::sql::accept::ACCEPT;
-use transport::sql::{COLUMN, DATABASE, ENCODING, QUERY, TIMEOUT, TLS, TLS_NAME, USER};
+use transport::sql::{COLUMN, DATABASE, ENCODING, QUERY, TIMEOUT, TLS, USER};
 use xcore::settings::{Applies, Fixed, Kind, Presence, Setting, Settings};
 
 /// Every setting a MySQL Location takes beyond its address, the server's
