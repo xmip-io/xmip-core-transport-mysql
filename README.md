@@ -2,11 +2,11 @@
 
 MySQL transport: one row of a query is one Stream, a send is one INSERT. A
 technology of
-[xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport). A
+[xmip-core-transport](https://github.com/xmip-io/xmip-core-transport). A
 transport only: MySQL is never a Xmip Storage server.
 
 MySQL and MariaDB speak one client/server protocol, and it is
-[xmip-core-library-mariadb](https://github.com/IlleNilsson/xmip-core-library-mariadb)'s.
+[xmip-core-library-mariadb](https://github.com/xmip-io/xmip-core-library-mariadb)'s.
 What is MySQL's own lands here and in its logins' modules, so that whatever
 Oracle changes in MySQL lands nowhere else.
 
@@ -23,11 +23,11 @@ A login is a plugin's, and a plugin is a mechanism, in its own module
 - `caching_sha2_password`, MySQL's default since 8.0 and, since 9.0 removed
   `mysql_native_password` (8.4 had it off unless the server was started with
   it), its only password plugin:
-  [xmip-core-authenticate-caching-sha2-password](https://github.com/IlleNilsson/xmip-core-authenticate-caching-sha2-password),
+  [xmip-core-authenticate-caching-sha2-password](https://github.com/xmip-io/xmip-core-authenticate-caching-sha2-password),
   its fast and full authentication, the password in full under TLS or sealed
   to the server's RSA key in the clear;
 - `mysql_native_password`, which a server may still switch an account to:
-  [xmip-core-authenticate-mysql-native-password](https://github.com/IlleNilsson/xmip-core-authenticate-mysql-native-password).
+  [xmip-core-authenticate-mysql-native-password](https://github.com/xmip-io/xmip-core-authenticate-mysql-native-password).
 
 A Location's secret goes out in the plugin the server names, through the
 presenter the composition root hands in for it (`transport::sql::plugins`,
@@ -65,4 +65,4 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.

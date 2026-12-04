@@ -3,7 +3,7 @@ name = "xmip-core-transport-mysql"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-mysql"
+repository = "https://github.com/xmip-io/xmip-core-transport-mysql"
 description = "MySQL transport: one row of a query is one Stream, a send is one INSERT; xmip-core-library-mariadb's protocol, its login a plugin's presenter, MySQL's caching_sha2_password first, and its far end's check an Admit handed in, over the estate's TLS where asked. What Oracle changes in MySQL lands here and in its logins' modules only. Never a Storage server. A xmip-core-transport technology."
 publish.workspace = true
 
